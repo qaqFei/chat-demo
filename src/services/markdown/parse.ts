@@ -28,12 +28,12 @@ const text = (value: string): Text => ({ type: 'text', value })
 /**
  * 解析正文，并把渲染器不单独处理的节点提前换掉，渲染时无需再读原文：
  * - 传入 sources 时，[citation:N] 换成角标节点，找不到来源的直接去掉
- * - disableLink 时链接只保留文字
+ * - 外部链接只保留文字
  * - 删除线保留原样的 ~ 定界符，脚注、引用式链接与定义显示原文
  */
 export function toMdAst(
   input: string,
-  { sources, disableLink }: { sources: Source[] | undefined; disableLink: boolean }
+  { sources }: { sources: Source[] | undefined }
 ): Root {
   const ast = fromMarkdown(input, {
     extensions: [
@@ -65,7 +65,8 @@ export function toMdAst(
     }
     switch (node.type) {
       case 'link':
-        return disableLink ? node.children : [node]
+        // 外部超链接一律禁用，只保留链接文字。
+        return node.children
       case 'delete': {
         // 解析器保证首尾定界符等长
         const delimiter = raw(node).match(/^~+/)?.[0] ?? ''

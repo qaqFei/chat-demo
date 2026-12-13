@@ -1,21 +1,13 @@
 import { translate, type TranslationMessage } from '../../i18n/index.js'
-import { resizeUploadImage } from '../../utils/resizeUploadImage.js'
-import { readMessageEvent } from './parseEvent.js'
 import { readServerSentEvents } from './sse.js'
+import { getApiConfig } from './config.js'
 import type {
   ApiErrorBody,
   CreateMessageRequest,
-  FileObject,
-  FilePurpose,
   MessageStreamEvent,
+  MessageUsage,
+  StopReason,
 } from './types.js'
-
-/** 构建期 API 地址，默认 https://api.deepseek.com；本地开发支持开发服务器代理 */
-export const API_ORIGIN = __API_ORIGIN__
-/** Anthropic 兼容接口的前缀 */
-const ANTHROPIC_BASE_URL = `${API_ORIGIN}/anthropic/v1`
-/** 引用 Files API 上传的图片、调用 Anthropic 兼容 Files API 时必须携带 */
-const FILES_BETA = 'files-api-2025-04-14'
 
 export type ApiErrorKind =
   /** 非 2xx 响应 */
@@ -24,7 +16,7 @@ export type ApiErrorKind =
   | 'stream'
   /** 请求没有到达服务端（断网、跨域被拦截等） */
   | 'network'
-  /** 流在 message_stop 之前结束 */
+  /** 流在正常结束前断开 */
   | 'interrupted'
   /** 响应不符合协议（如非 SSE 响应） */
   | 'protocol'
@@ -83,108 +75,180 @@ export const request = async (url: string, init: RequestInit): Promise<Response>
   return response
 }
 
-const anthropicHeaders = (apiKey: string, beta: boolean): Record<string, string> => ({
-  // DeepSeek 兼容接口的鉴权方式，也可使用 Authorization: Bearer。
-  'x-api-key': apiKey,
-  // Files API 和通过 file_id 引用图片时必传；纯文本聊天无需携带。
-  ...(beta ? { 'anthropic-beta': FILES_BETA } : {}),
-})
+const chatCompletionsUrl = (endpoint: string) =>
+  /\/chat\/completions\/?$/.test(endpoint) ? endpoint : `${endpoint}/chat/completions`
 
-/** 用 GET /models 校验 API Key（不产生费用） */
-export const verifyApiKey = async (apiKey: string, signal?: AbortSignal): Promise<void> => {
-  await request(`${API_ORIGIN}/models`, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${apiKey}` },
-    signal,
-  })
-}
-
-/**
- * POST /anthropic/v1/files 上传附件（不设过期时间，会话里的历史附件一直可用）。
- * purpose 为 null 时不传该字段（图片）；purpose 必须排在 file 之前。
- */
-export const uploadFile = async (
-  apiKey: string,
-  file: File,
-  purpose: FilePurpose | null,
-  signal?: AbortSignal
-): Promise<FileObject> => {
-  const form = new FormData()
-  if (purpose) {
-    form.append('purpose', purpose)
+const toUsage = (value: unknown): MessageUsage | undefined => {
+  if (typeof value !== 'object' || value === null) {
+    return undefined
   }
-  form.append('file', purpose === null ? await resizeUploadImage(file, signal) : file)
-  const response = await request(`${ANTHROPIC_BASE_URL}/files`, {
-    method: 'POST',
-    headers: anthropicHeaders(apiKey, true),
-    body: form,
-    signal,
-  })
-  return (await response.json()) as FileObject
+  const usage = value as Record<string, unknown>
+  const input = usage.prompt_tokens
+  const output = usage.completion_tokens
+  if (typeof input !== 'number' || typeof output !== 'number') {
+    return undefined
+  }
+  return {
+    input_tokens: input,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: output,
+  }
 }
 
-/** DELETE /anthropic/v1/files/{file_id} */
-export const deleteFile = async (apiKey: string, fileId: string): Promise<void> => {
-  await request(`${ANTHROPIC_BASE_URL}/files/${encodeURIComponent(fileId)}`, {
-    method: 'DELETE',
-    headers: anthropicHeaders(apiKey, true),
-  })
-}
+const stopReason = (reason: unknown): StopReason =>
+  reason === 'length' ? 'max_tokens' : reason === 'content_filter' ? 'refusal' : 'end_turn'
 
-const hasFile = (body: CreateMessageRequest) =>
-  body.messages.some(
-    (message) =>
-      typeof message.content !== 'string' &&
-      message.content.some((block) => block.type === 'image' || block.type === 'document')
-  )
+const readDelta = (value: unknown) => {
+  if (typeof value !== 'object' || value === null) {
+    return null
+  }
+  return value as Record<string, unknown>
+}
 
 /**
- * POST /anthropic/v1/messages（stream: true），逐个产出流式事件，收到 message_stop 时结束。
- * ping、保活注释与无法解析的内容不产出；中止请求时抛出 signal 的 AbortError。
+ * POST {endpoint}/chat/completions（stream: true），把 OpenAI 兼容的增量转换成
+ * 应用内部使用的流式事件。推理内容（reasoning_content / reasoning）作为思考块输出。
  */
 export async function* streamMessage(
-  apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal
 ): AsyncGenerator<MessageStreamEvent> {
-  const response = await request(`${ANTHROPIC_BASE_URL}/messages`, {
+  const config = getApiConfig()
+  if (!config?.endpoint || !config.apikey || !config.name) {
+    throw new ApiError('protocol', {
+      key: 'apiNotInitialized',
+    })
+  }
+
+  const messages = body.system
+    ? [{ role: 'system' as const, content: body.system }, ...body.messages]
+    : body.messages
+  const response = await request(chatCompletionsUrl(config.endpoint), {
     method: 'POST',
     headers: {
-      ...anthropicHeaders(apiKey, hasFile(body)),
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     },
-    body: JSON.stringify({ ...body, stream: true }),
+    body: JSON.stringify({
+      AccessToken: config.apikey,
+      model: config.name,
+      messages,
+      stream: true,
+      thinking: { type: body.thinking ? 'enabled' : 'disabled' },
+    }),
     signal,
   })
+
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!response.body || !contentType.includes('text/event-stream')) {
     throw await readErrorResponse(response, 'protocol', '')
   }
-  for await (const { event: eventName, data } of readServerSentEvents(response.body, signal)) {
+
+  yield { type: 'message_start', message: { id: '', model: config.name } }
+
+  let blockIndex = 0
+  let thinkingIndex: number | null = null
+  let textIndex: number | null = null
+  let usage: MessageUsage | undefined
+  let finish: StopReason = 'end_turn'
+
+  const closeThinking = function* () {
+    if (thinkingIndex !== null) {
+      yield { type: 'content_block_stop' as const, index: thinkingIndex }
+      thinkingIndex = null
+      blockIndex += 1
+    }
+  }
+  const closeText = function* () {
+    if (textIndex !== null) {
+      yield { type: 'content_block_stop' as const, index: textIndex }
+      textIndex = null
+      blockIndex += 1
+    }
+  }
+
+  for await (const { data } of readServerSentEvents(response.body, signal)) {
+    if (data === '[DONE]') {
+      break
+    }
     let payload: unknown
     try {
       payload = JSON.parse(data)
     } catch {
-      if (eventName !== 'error') {
-        continue
-      }
+      continue
     }
     if (isErrorBody(payload)) {
       throw new ApiError('stream', payload.error.message)
     }
-    if (eventName === 'error') {
-      throw new ApiError('stream', data)
-    }
-    const event = readMessageEvent(payload)
-    if (!event) {
+    const chunk = payload as Record<string, unknown>
+    usage = toUsage(chunk.usage) ?? usage
+    const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined
+    if (typeof choice !== 'object' || choice === null) {
       continue
     }
-    yield event
-    if (event.type === 'message_stop') {
-      return
+    const delta = readDelta((choice as Record<string, unknown>).delta)
+    if (!delta) {
+      continue
+    }
+
+    const reasoning =
+      typeof delta.reasoning_content === 'string'
+        ? delta.reasoning_content
+        : typeof delta.reasoning === 'string'
+          ? delta.reasoning
+          : ''
+    if (reasoning) {
+      if (textIndex !== null) {
+        yield* closeText()
+      }
+      if (thinkingIndex === null) {
+        thinkingIndex = blockIndex
+        yield {
+          type: 'content_block_start',
+          index: thinkingIndex,
+          content_block: { type: 'thinking', thinking: '', signature: '' },
+        }
+      }
+      yield {
+        type: 'content_block_delta',
+        index: thinkingIndex,
+        delta: { type: 'thinking_delta', thinking: reasoning },
+      }
+    }
+
+    const content = typeof delta.content === 'string' ? delta.content : ''
+    if (content) {
+      if (thinkingIndex !== null) {
+        yield* closeThinking()
+      }
+      if (textIndex === null) {
+        textIndex = blockIndex
+        yield {
+          type: 'content_block_start',
+          index: textIndex,
+          content_block: { type: 'text', text: '' },
+        }
+      }
+      yield {
+        type: 'content_block_delta',
+        index: textIndex,
+        delta: { type: 'text_delta', text: content },
+      }
+    }
+
+    const reason = (choice as Record<string, unknown>).finish_reason
+    if (reason) {
+      finish = stopReason(reason)
     }
   }
-  // 服务端没有提供错误内容时保持为空，不推测断流原因。
-  throw new ApiError('interrupted', '')
+
+  yield* closeThinking()
+  yield* closeText()
+  yield {
+    type: 'message_delta',
+    delta: { stop_reason: finish, stop_sequence: null },
+    usage,
+  }
+  yield { type: 'message_stop' }
 }

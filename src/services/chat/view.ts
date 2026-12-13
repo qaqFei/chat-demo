@@ -7,7 +7,10 @@ import type {
   WebSearchResult,
   WebSearchToolResultBlock,
 } from '../api/types.js'
-import type { AssistantMessage, ThinkingPart } from './types.js'
+import type { AssistantMessage, ReplyBlock, ThinkingPart } from './types.js'
+
+/** 模型输出中包裹思考段的标记 token */
+const SPECIAL_TOKEN = 'think'
 
 /**
  * 由回复的内容块推导界面需要的结构：思考与工具步骤的时间线、带引用角标的正文、可引用的来源列表。
@@ -180,6 +183,45 @@ const joinTextBlocks = (
   return { markdown, text }
 }
 
+const OPEN_TAG = `<${SPECIAL_TOKEN}>`
+const CLOSE_TAG = `</${SPECIAL_TOKEN}>`
+
+/** 把文本块中包裹的思考段拆成独立的思考块，剩余部分保留为文本块。 */
+const splitSpecialThinking = (blocks: ReplyBlock[]): ReplyBlock[] => {
+  const result: ReplyBlock[] = []
+  for (const block of blocks) {
+    if (block.type !== 'text') {
+      result.push(block)
+      continue
+    }
+    const openIndex = block.text.indexOf(OPEN_TAG)
+    if (openIndex === -1) {
+      result.push(block)
+      continue
+    }
+    const prefix = block.text.slice(0, openIndex).trim()
+    if (prefix) {
+      result.push({ type: 'text', text: prefix })
+    }
+    const afterOpen = block.text.slice(openIndex + OPEN_TAG.length)
+    const closeIndex = afterOpen.indexOf(CLOSE_TAG)
+    if (closeIndex === -1) {
+      // 未闭合：思考到一半也归入思考块
+      const thinkingBlock: ThinkingPart = { type: 'thinking', thinking: afterOpen.trim() }
+      result.push(thinkingBlock)
+    } else {
+      const thinkingText = afterOpen.slice(0, closeIndex).trim()
+      const thinkingBlock: ThinkingPart = { type: 'thinking', thinking: thinkingText }
+      result.push(thinkingBlock)
+      const remaining = afterOpen.slice(closeIndex + CLOSE_TAG.length).trim()
+      if (remaining) {
+        result.push({ type: 'text', text: remaining })
+      }
+    }
+  }
+  return result
+}
+
 export const buildReplyView = (reply: AssistantMessage, streaming: boolean): ReplyView => {
   const results = new Map<string, WebSearchToolResultBlock | WebFetchToolResultBlock>()
   for (const block of reply.blocks) {
@@ -230,7 +272,7 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
     pendingText = []
   }
 
-  reply.blocks.forEach((block, index) => {
+  splitSpecialThinking(reply.blocks).forEach((block, index) => {
     // 模板统一由 describeReply 展示，不能混入模型正文或工具步骤前的说明文字。
     if (block.type === 'text' && block.isTemplate) {
       return

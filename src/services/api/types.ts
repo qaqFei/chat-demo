@@ -4,7 +4,7 @@
  * 声明 deepseek_web_search / deepseek_read_url 或设置 safety_check.level 为 high 时进入扩展模式。
  */
 
-export type ChatModel = 'deepseek-flash' | 'deepseek-v4-pro'
+export type ChatModel = string
 
 // ---------- 响应：内容块 ----------
 
@@ -172,14 +172,17 @@ export type DeepseekReadUrlTool = {
   name: 'deepseek_read_url'
 }
 
+/** OpenAI 兼容的聊天消息 */
+export type ChatMessageParam = {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
 export type CreateMessageRequest = {
-  model: ChatModel
   system: string
-  messages: MessageParam[]
-  thinking: { type: 'enabled' | 'disabled' }
-  tools: (DeepseekWebSearchTool | DeepseekReadUrlTool)[]
-  safety_check: { level: 'high' }
-  title?: { enabled: boolean }
+  messages: ChatMessageParam[]
+  /** 请求时是否开启深度思考 */
+  thinking: boolean
 }
 
 // ---------- 响应：流式事件 ----------
